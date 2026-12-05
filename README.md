@@ -34,10 +34,15 @@ The shown values always belong to the newest **measurement time**, not to the ne
 3. Optionally set *Sender contains*, *Subject contains* and/or *Recipient contains* so that only the relevant mails are fetched.
    Use the recipient filter when one mailbox receives several addresses (aliases) and only one of them carries the tank mails.
    It compares against the recipient address that the IMAP instance reports for each mail.
+   Each filter accepts several alternatives separated by `|` (a mail passes if it matches any of them).
+   Mails that you forward by hand come from the forwarding account, not from the original sender,
+   and their subject usually starts with `Fwd:` or `WG:`, so filter on the forwarding account, the recipient or the keyword instead.
    *IMAP keyword* selects mails that carry a given IMAP flag or keyword (for example one set by a server-side mail rule).
    The module looks for the keyword in the flags that the IMAP instance reports per mail; *Show reported mail flags* lists them.
    If a custom keyword does not show up there, the IMAP instance does not expose it and another filter has to be used.
    The mail text decides in the end: mails without a reading are ignored.
+   Readings are also found in forwarded mails (inline forward with header block, quoted lines, HTML-only bodies,
+   undecoded quoted-printable and ISO-8859-1 text). Mails that carry the original only as an attachment are not read.
 
 ### History
 

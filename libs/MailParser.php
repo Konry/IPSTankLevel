@@ -17,8 +17,17 @@ class TankLevelMailParser
      */
     public static function Parse(string $text, string $contentType = '', ?DateTimeZone $timeZone = null): ?array
     {
-        $text = self::Normalize($text, $contentType);
+        $result = self::ParseNormalized(self::Normalize($text, $contentType), $timeZone);
+        if ($result === null && preg_match('/=[0-9A-F]{2}|=\r?\n/', $text)) {
+            // Quoted-printable that was not decoded (soft line breaks, encoded umlauts).
+            $result = self::ParseNormalized(self::Normalize(quoted_printable_decode($text), $contentType), $timeZone);
+        }
 
+        return $result;
+    }
+
+    private static function ParseNormalized(string $text, ?DateTimeZone $timeZone): ?array
+    {
         $timePattern = '/letzte\s+Messung\s+am\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/iu';
         $percentPattern = '/Volumen\s+hat\s+([0-9][0-9.,]*)\s*%/iu';
         $litersPattern = '/entspricht\s+([0-9][0-9.,]*)\s*l\s+von\s+([0-9][0-9.,]*)\s*l(?![[:alpha:]])/iu';
@@ -62,6 +71,7 @@ class TankLevelMailParser
      */
     public static function Normalize(string $text, string $contentType = ''): string
     {
+        $text = self::ToUtf8($text);
         if (stripos($contentType, 'html') !== false || preg_match('/<[a-z!\/][^>]*>/i', $text)) {
             $text = preg_replace('/<\s*(br|\/p|\/div|\/tr|\/li)[^>]*>/i', "\n", $text);
             $text = strip_tags($text);
@@ -76,6 +86,22 @@ class TankLevelMailParser
         }
 
         return trim((string) $collapsed);
+    }
+
+    /**
+     * Bodies in a legacy 8-bit charset (ISO-8859-1) are converted; valid UTF-8 stays untouched.
+     */
+    private static function ToUtf8(string $text): string
+    {
+        if (preg_match('//u', $text)) {
+            return $text;
+        }
+
+        return preg_replace_callback('/[\x80-\xFF]/', function (array $match): string {
+            $byte = ord($match[0]);
+
+            return chr(0xC0 | ($byte >> 6)) . chr(0x80 | ($byte & 0x3F));
+        }, $text);
     }
 
     /**

@@ -126,10 +126,10 @@ class TankLevelMail extends IPSModule
         }
 
         $lastUid = $this->ReadAttributeInteger('LastUID');
-        $sender = strtolower(trim($this->ReadPropertyString('SenderFilter')));
-        $subject = strtolower(trim($this->ReadPropertyString('SubjectFilter')));
-        $recipient = strtolower(trim($this->ReadPropertyString('RecipientFilter')));
-        $keyword = strtolower(trim($this->ReadPropertyString('KeywordFilter')));
+        $sender = $this->SplitFilter($this->ReadPropertyString('SenderFilter'));
+        $subject = $this->SplitFilter($this->ReadPropertyString('SubjectFilter'));
+        $recipient = $this->SplitFilter($this->ReadPropertyString('RecipientFilter'));
+        $keyword = $this->SplitFilter($this->ReadPropertyString('KeywordFilter'));
 
         $candidates = [];
         foreach ($mails as $mail) {
@@ -301,41 +301,63 @@ class TankLevelMail extends IPSModule
         return $archive;
     }
 
-    private function MatchesFilter(array $mail, string $sender, string $subject, string $recipient, string $keyword): bool
+    /**
+     * Every filter takes alternatives separated by "|"; a mail passes a filter if it matches any of them.
+     *
+     * @return string[] lower case alternatives, empty if the filter is not used
+     */
+    private function SplitFilter(string $filter): array
     {
-        if ($sender !== '') {
-            $haystack = strtolower((string) ($mail['SenderAddress'] ?? '') . ' ' . (string) ($mail['SenderName'] ?? ''));
-            if (strpos($haystack, $sender) === false) {
-                return false;
-            }
+        $parts = array_map('trim', explode('|', strtolower($filter)));
+
+        return array_values(array_filter($parts, function (string $part): bool {
+            return $part !== '';
+        }));
+    }
+
+    private function MatchesFilter(array $mail, array $sender, array $subject, array $recipient, array $keyword): bool
+    {
+        if (!$this->ContainsAny(strtolower((string) ($mail['SenderAddress'] ?? '') . ' ' . (string) ($mail['SenderName'] ?? '')), $sender)) {
+            return false;
         }
-        if ($subject !== '') {
-            if (strpos(strtolower((string) ($mail['Subject'] ?? '')), $subject) === false) {
-                return false;
-            }
+        if (!$this->ContainsAny(strtolower((string) ($mail['Subject'] ?? '')), $subject)) {
+            return false;
         }
-        if ($recipient !== '') {
-            if (strpos(strtolower((string) ($mail['Recipient'] ?? '')), $recipient) === false) {
-                return false;
-            }
+        if (!$this->ContainsAny(strtolower((string) ($mail['Recipient'] ?? '')), $recipient)) {
+            return false;
         }
-        if ($keyword !== '' && !$this->HasKeyword($mail['Flags'] ?? '', $keyword)) {
+        if (count($keyword) > 0 && !$this->HasKeyword($mail['Flags'] ?? '', $keyword)) {
             return false;
         }
 
         return true;
     }
 
+    private function ContainsAny(string $haystack, array $needles): bool
+    {
+        if (count($needles) === 0) {
+            return true;
+        }
+        foreach ($needles as $needle) {
+            if (strpos($haystack, $needle) !== false) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
-     * True if the IMAP flags of a mail contain the keyword (whole word, any case, with or without a leading backslash).
+     * True if the IMAP flags of a mail contain one of the keywords (whole word, any case, with or without a leading backslash).
      *
      * @param array|string $flags
+     * @param string[]     $keywords
      */
-    private function HasKeyword($flags, string $keyword): bool
+    private function HasKeyword($flags, array $keywords): bool
     {
         $tokens = is_array($flags) ? $flags : preg_split('/[\s,;|]+/', (string) $flags);
         foreach ($tokens as $token) {
-            if (strtolower(ltrim(trim((string) $token), '\\')) === $keyword) {
+            if (in_array(strtolower(ltrim(trim((string) $token), '\\')), $keywords, true)) {
                 return true;
             }
         }
