@@ -670,7 +670,7 @@ class TankLevelMail extends IPSModule
     }
 
     /**
-     * True if the IMAP flags of a mail contain one of the keywords (whole word, any case, with or without a leading backslash).
+     * True if the IMAP flags of a mail contain one of the keywords (whole word, any case, with or without a leading backslash or dollar sign).
      *
      * @param array|string $flags
      * @param string[]     $keywords
@@ -678,13 +678,25 @@ class TankLevelMail extends IPSModule
     private function HasKeyword($flags, array $keywords): bool
     {
         $tokens = is_array($flags) ? $flags : preg_split('/[\s,;|]+/', (string) $flags);
+        $wanted = array_map(function (string $keyword): string {
+            return $this->NormalizeFlag($keyword);
+        }, $keywords);
         foreach ($tokens as $token) {
-            if (in_array(strtolower(ltrim(trim((string) $token), '\\')), $keywords, true)) {
+            if (in_array($this->NormalizeFlag((string) $token), $wanted, true)) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Servers show custom keywords differently ("tank", "$tank", system flags as "\Seen"), so compare without
+     * a leading backslash or dollar sign and without regard to case.
+     */
+    private function NormalizeFlag(string $flag): string
+    {
+        return strtolower(ltrim(trim($flag), '\\$'));
     }
 
     private function ChangeStatus(int $status): void
