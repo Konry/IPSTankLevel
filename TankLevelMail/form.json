@@ -1,9 +1,88 @@
 {
     "elements": [
         {
-            "type": "SelectInstance",
-            "name": "ImapInstanceID",
-            "caption": "IMAP instance"
+            "type": "Select",
+            "name": "Source",
+            "caption": "Mail source",
+            "options": [
+                {
+                    "caption": "IMAP account",
+                    "value": 0
+                },
+                {
+                    "caption": "Symcon IMAP instance",
+                    "value": 1
+                }
+            ]
+        },
+        {
+            "type": "ExpansionPanel",
+            "caption": "IMAP account",
+            "expanded": true,
+            "items": [
+                {
+                    "type": "ValidationTextBox",
+                    "name": "ImapHost",
+                    "caption": "Host"
+                },
+                {
+                    "type": "NumberSpinner",
+                    "name": "ImapPort",
+                    "caption": "Port",
+                    "minimum": 1,
+                    "maximum": 65535
+                },
+                {
+                    "type": "Select",
+                    "name": "ImapSecurity",
+                    "caption": "Security",
+                    "options": [
+                        {
+                            "caption": "SSL/TLS",
+                            "value": 1
+                        },
+                        {
+                            "caption": "STARTTLS",
+                            "value": 2
+                        },
+                        {
+                            "caption": "None",
+                            "value": 0
+                        }
+                    ]
+                },
+                {
+                    "type": "CheckBox",
+                    "name": "ImapVerifyPeer",
+                    "caption": "Verify certificate"
+                },
+                {
+                    "type": "ValidationTextBox",
+                    "name": "ImapUser",
+                    "caption": "User"
+                },
+                {
+                    "type": "PasswordTextBox",
+                    "name": "ImapPassword",
+                    "caption": "Password"
+                },
+                {
+                    "type": "ValidationTextBox",
+                    "name": "ImapFolder",
+                    "caption": "Folder"
+                }
+            ]
+        },
+        {
+            "type": "ExpansionPanel",
+            "caption": "Symcon IMAP instance",
+            "items": [
+                {
+                    "type": "SelectInstance",
+                    "name": "ImapInstanceID",
+                    "caption": "IMAP instance"
+                }
+            ]
         },
         {
             "type": "ValidationTextBox",
@@ -58,6 +137,11 @@
         },
         {
             "type": "Button",
+            "caption": "Show folders",
+            "onClick": "echo TLM_ListFolders($id);"
+        },
+        {
+            "type": "Button",
             "caption": "Show reported mail flags",
             "onClick": "echo TLM_DescribeFlags($id);"
         }
@@ -71,12 +155,22 @@
         {
             "code": 104,
             "icon": "inactive",
-            "caption": "Select an IMAP instance"
+            "caption": "Mail source is not configured"
         },
         {
             "code": 201,
             "icon": "error",
-            "caption": "IMAP instance not readable"
+            "caption": "Mail source not readable"
+        },
+        {
+            "code": 202,
+            "icon": "error",
+            "caption": "Login failed"
+        },
+        {
+            "code": 203,
+            "icon": "error",
+            "caption": "Folder not found"
         }
     ]
 }

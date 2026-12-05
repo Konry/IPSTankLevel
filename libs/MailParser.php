@@ -127,7 +127,8 @@ class TankLevelMailParser
         if ($depth > 6) {
             return [];
         }
-        if (preg_match('/\A\s*Content-(?:Type|Transfer-Encoding):/i', $raw)) {
+        // A complete mail or a single part: a header block, a blank line, then the body.
+        if (preg_match('/\A\s*(?:[A-Za-z][A-Za-z0-9-]*:[^\r\n]*\r?\n(?:[ \t][^\r\n]*\r?\n)*)+\r?\n/', $raw)) {
             return self::PartsFromEntity(ltrim($raw), $depth);
         }
         if (!preg_match('/^--([^\s]{3,})[ \t]*\r?\n(?=[A-Za-z][A-Za-z-]*:)/m', $raw, $match)) {
@@ -219,7 +220,7 @@ class TankLevelMailParser
         return self::Latin1ToUtf8($text);
     }
 
-    private static function Latin1ToUtf8(string $text): string
+    public static function Latin1ToUtf8(string $text): string
     {
         return (string) preg_replace_callback('/[\x80-\xFF]/', function (array $match): string {
             $byte = ord($match[0]);
