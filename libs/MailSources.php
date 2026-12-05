@@ -17,6 +17,11 @@ interface TankLevelMailSource
     public function Open(): array;
 
     /**
+     * @return int number of mails with a UID greater than $afterUid, matching or not
+     */
+    public function CountAfter(int $afterUid): int;
+
+    /**
      * @return array[] up to $limit mails with a UID greater than $afterUid, ascending, each with
      *                 UID, SenderAddress, SenderName, Subject, Recipient and Flags
      */
@@ -37,10 +42,15 @@ class TankLevelSymconImapSource implements TankLevelMailSource
 {
     private $instanceID;
     private $mails = [];
+    private $debug;
 
-    public function __construct(int $instanceID)
+    /**
+     * @param callable|null $debug function (string $topic, string $text)
+     */
+    public function __construct(int $instanceID, ?callable $debug = null)
     {
         $this->instanceID = $instanceID;
+        $this->debug = $debug;
     }
 
     public function Open(): array
@@ -61,8 +71,23 @@ class TankLevelSymconImapSource implements TankLevelMailSource
             }
         }
         ksort($this->mails);
+        if ($this->debug !== null) {
+            call_user_func($this->debug, 'Imap', sprintf('Symcon IMAP instance %d: %d mail(s) in its cache', $this->instanceID, count($this->mails)));
+        }
 
         return ['UidValidity' => 0];
+    }
+
+    public function CountAfter(int $afterUid): int
+    {
+        $count = 0;
+        foreach (array_keys($this->mails) as $uid) {
+            if ($uid > $afterUid) {
+                $count++;
+            }
+        }
+
+        return $count;
     }
 
     public function ListMeta(int $afterUid, int $limit): array
@@ -89,7 +114,13 @@ class TankLevelSymconImapSource implements TankLevelMailSource
             throw new TankLevelImapException('Mail not available');
         }
 
-        return ['Text' => (string) ($mail['Text'] ?? ''), 'ContentType' => (string) ($mail['ContentType'] ?? '')];
+        $text = (string) ($mail['Text'] ?? '');
+        $type = (string) ($mail['ContentType'] ?? '');
+        if ($this->debug !== null) {
+            call_user_func($this->debug, 'Imap', sprintf('UID %d: %d bytes of text received, content type "%s"', $uid, strlen($text), $type));
+        }
+
+        return ['Text' => $text, 'ContentType' => $type];
     }
 
     public function Close(): void
@@ -122,7 +153,7 @@ class TankLevelDirectImapSource implements TankLevelMailSource
     private $pending = null;
 
     /**
-     * @param array $settings Host, Port, Security, VerifyPeer, User, Password, Folder
+     * @param array $settings Host, Port, Security, VerifyPeer, User, Password, Folder, optional Debug (function (string $topic, string $text))
      */
     public function __construct(array $settings)
     {
@@ -137,6 +168,7 @@ class TankLevelDirectImapSource implements TankLevelMailSource
             (int) $this->settings['Security'],
             (bool) $this->settings['VerifyPeer']
         );
+        $client->SetDebug($this->settings['Debug'] ?? null);
         $client->Connect();
         $this->client = $client;
         $client->Login((string) $this->settings['User'], (string) $this->settings['Password']);
@@ -144,6 +176,17 @@ class TankLevelDirectImapSource implements TankLevelMailSource
         $this->pending = null;
 
         return ['UidValidity' => $state['UidValidity']];
+    }
+
+    public function CountAfter(int $afterUid): int
+    {
+        if ($this->pending === null) {
+            $this->pending = $this->client->UidSearchAfter($afterUid);
+        }
+
+        return count(array_filter($this->pending, function (int $uid) use ($afterUid): bool {
+            return $uid > $afterUid;
+        }));
     }
 
     public function ListMeta(int $afterUid, int $limit): array
@@ -185,6 +228,7 @@ class TankLevelDirectImapSource implements TankLevelMailSource
             (int) $this->settings['Security'],
             (bool) $this->settings['VerifyPeer']
         );
+        $client->SetDebug($this->settings['Debug'] ?? null);
         $client->Connect();
         try {
             $client->Login((string) $this->settings['User'], (string) $this->settings['Password']);

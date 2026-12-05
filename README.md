@@ -85,7 +85,8 @@ The shown values always belong to the newest **measurement time**, not to the ne
 ### Notes
 
 - The measurement time in the mail has no time zone; it is read in the time zone of the Symcon system.
-- Status changes are written to the message log; details are in the debug output of the instance.
+- Status changes are written to the message log. The **Debug** window of the instance shows every run: connection, folder, how many mails are waiting,
+  each mail with the reason it was read or skipped, archive checks and writes, and how many mails remain. The password is never written there.
 
 ## Functions
 

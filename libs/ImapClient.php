@@ -37,6 +37,7 @@ class TankLevelImapClient
     private $timeout;
     private $stream = null;
     private $counter = 0;
+    private $debug = null;
 
     public function __construct(string $host, int $port, int $security, bool $verifyPeer, int $timeoutSeconds = 15)
     {
@@ -47,8 +48,25 @@ class TankLevelImapClient
         $this->timeout = max(1, $timeoutSeconds);
     }
 
+    /**
+     * @param callable|null $debug function (string $topic, string $text) for diagnostic output; never receives the password
+     */
+    public function SetDebug(?callable $debug): void
+    {
+        $this->debug = $debug;
+    }
+
+    private function Debug(string $text): void
+    {
+        if ($this->debug !== null) {
+            call_user_func($this->debug, 'Imap', $text);
+        }
+    }
+
     public function Connect(): void
     {
+        $names = [self::SECURITY_NONE => 'no encryption', self::SECURITY_SSL => 'SSL/TLS', self::SECURITY_STARTTLS => 'STARTTLS'];
+        $this->Debug(sprintf('Connecting to %s:%d (%s)', $this->host, $this->port, $names[$this->security] ?? 'unknown'));
         $scheme = $this->security === self::SECURITY_SSL ? 'ssl' : 'tcp';
         $context = stream_context_create([
             'ssl' => [
@@ -64,6 +82,7 @@ class TankLevelImapClient
         $errorText = '';
         $stream = @stream_socket_client($scheme . '://' . $this->host . ':' . $this->port, $errorNumber, $errorText, $this->timeout, STREAM_CLIENT_CONNECT, $context);
         if ($stream === false) {
+            $this->Debug('Connection failed: ' . ($errorText !== '' ? $errorText : 'error ' . $errorNumber));
             throw new TankLevelImapException('Cannot connect: ' . ($errorText !== '' ? $errorText : 'error ' . $errorNumber));
         }
         stream_set_timeout($stream, $this->timeout);
@@ -73,17 +92,21 @@ class TankLevelImapClient
         if (stripos($greeting, '* OK') !== 0 && stripos($greeting, '* PREAUTH') !== 0) {
             throw new TankLevelImapException('Unexpected greeting from the server');
         }
+        $this->Debug('Connected, server greeting: ' . substr(trim($greeting), 0, 120));
 
         if ($this->security === self::SECURITY_STARTTLS) {
             $this->Command('STARTTLS');
             if (!@stream_socket_enable_crypto($this->stream, true, STREAM_CRYPTO_METHOD_TLS_CLIENT)) {
+                $this->Debug('TLS handshake failed (certificate not accepted or no TLS support)');
                 throw new TankLevelImapException('TLS handshake failed');
             }
+            $this->Debug('Encryption started (STARTTLS)');
         }
     }
 
     public function Login(string $user, string $password): void
     {
+        $this->Debug('Logging in as ' . $user . ' (AUTHENTICATE PLAIN)');
         $tag = $this->NextTag();
         $this->Write($tag . ' AUTHENTICATE PLAIN');
         $response = $this->ReadResponses($tag, true);
@@ -92,16 +115,21 @@ class TankLevelImapClient
             $response = $this->ReadResponses($tag);
         }
         if ($response['status'] === 'OK') {
+            $this->Debug('Login accepted');
+
             return;
         }
+        $this->Debug('AUTHENTICATE PLAIN was refused (' . $response['text'] . '), trying LOGIN');
 
         // Fall back to LOGIN for servers without AUTH=PLAIN.
         $tag = $this->NextTag();
         $this->Write($tag . ' LOGIN ' . $this->Quote($user) . ' ' . $this->Quote($password));
         $response = $this->ReadResponses($tag);
         if ($response['status'] !== 'OK') {
+            $this->Debug('Login refused: ' . $response['text']);
             throw new TankLevelImapAuthException('Login failed: ' . $response['text']);
         }
+        $this->Debug('Login accepted');
     }
 
     /**
@@ -115,6 +143,7 @@ class TankLevelImapClient
         $this->Write($tag . ' EXAMINE ' . $this->Quote($this->EncodeFolder($folder)));
         $response = $this->ReadResponses($tag);
         if ($response['status'] !== 'OK') {
+            $this->Debug(sprintf('Folder "%s" cannot be opened: %s', $folder, $response['text']));
             throw new TankLevelImapFolderException('Folder not readable: ' . $response['text']);
         }
 
@@ -127,6 +156,7 @@ class TankLevelImapClient
                 $state['UidValidity'] = (int) $match[1];
             }
         }
+        $this->Debug(sprintf('Folder "%s" opened read-only (EXAMINE): %d mails, UIDVALIDITY %d', $folder, $state['Exists'], $state['UidValidity']));
 
         return $state;
     }
@@ -149,6 +179,7 @@ class TankLevelImapClient
             }
         }
         ksort($found);
+        $this->Debug(sprintf('UID SEARCH after UID %d: %d mail(s)%s', $uid, count($found), count($found) > 0 ? ', UIDs ' . $this->Range(array_values($found)) : ''));
 
         return array_values($found);
     }
@@ -175,6 +206,7 @@ class TankLevelImapClient
                 $result[(int) $uidMatch[1]] = ['Flags' => $flags, 'Header' => $item['literals'][0] ?? ''];
             }
         }
+        $this->Debug(sprintf('Headers and flags fetched for %d of %d mail(s)', count($result), count($uids)));
 
         return $result;
     }
@@ -188,10 +220,13 @@ class TankLevelImapClient
         foreach ($untagged as $item) {
             if (preg_match('/^\* \d+ FETCH/i', $item['text']) && isset($item['literals'][0])
                 && (!preg_match('/\bUID (\d+)/i', $item['text'], $match) || (int) $match[1] === $uid)) {
+                $this->Debug(sprintf('UID %d: %d bytes downloaded (BODY.PEEK, mail stays unread)', $uid, strlen($item['literals'][0])));
+
                 return $item['literals'][0];
             }
         }
 
+        $this->Debug(sprintf('UID %d: the server returned no mail text', $uid));
         throw new TankLevelImapException('Mail not available');
     }
 
@@ -207,6 +242,7 @@ class TankLevelImapClient
                 $names[] = $this->DecodeFolder($name);
             }
         }
+        $this->Debug(sprintf('LIST: %d folder(s)', count($names)));
 
         return $names;
     }
@@ -237,6 +273,18 @@ class TankLevelImapClient
         }
 
         return $response['untagged'];
+    }
+
+    /**
+     * @param int[] $uids ascending
+     */
+    private function Range(array $uids): string
+    {
+        if (count($uids) <= 6) {
+            return implode(', ', $uids);
+        }
+
+        return $uids[0] . ' ... ' . $uids[count($uids) - 1];
     }
 
     private function NextTag(): string

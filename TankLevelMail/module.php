@@ -106,28 +106,44 @@ class TankLevelMail extends IPSModule
     public function Poll()
     {
         if (!$this->ConfigurationComplete()) {
+            $this->SendDebug('Poll', 'Not configured: host, user and password (or the IMAP instance) are missing, nothing to do', 0);
             $this->SetTimerInterval('Poll', 0);
             $this->ChangeStatus(104);
             return;
         }
+
+        $fromAccount = $this->ReadPropertyInteger('Source') !== self::SOURCE_SYMCON;
+        $this->SendDebug('Poll', sprintf(
+            'Run started. Source: %s%s. Saved position: UID %d (UIDVALIDITY %d). At most %d mail(s) per run.',
+            $fromAccount ? 'IMAP account' : 'Symcon IMAP instance',
+            $fromAccount ? ', folder "' . $this->FolderName() . '"' : '',
+            $this->ReadAttributeInteger('LastUID'),
+            $this->ReadAttributeInteger('UidValidity'),
+            max(1, $this->ReadPropertyInteger('MaxMailsPerRun'))
+        ), 0);
 
         $more = false;
         try {
             $more = $this->ProcessMailbox();
             $this->ChangeStatus(102);
         } catch (TankLevelImapAuthException $e) {
-            $this->SendDebug('Poll', $e->getMessage(), 0);
+            $this->SendDebug('Poll', 'Error (login): ' . $e->getMessage(), 0);
             $this->ChangeStatus(202);
         } catch (TankLevelImapFolderException $e) {
-            $this->SendDebug('Poll', $e->getMessage(), 0);
+            $this->SendDebug('Poll', 'Error (folder): ' . $e->getMessage(), 0);
             $this->ChangeStatus(203);
         } catch (Throwable $e) {
-            $this->SendDebug('Poll', $e->getMessage(), 0);
+            $this->SendDebug('Poll', 'Error: ' . $e->getMessage(), 0);
             $this->ChangeStatus(201);
         }
 
         $seconds = max(60, $this->ReadPropertyInteger('PollSeconds'));
         $this->SetTimerInterval('Poll', $more ? self::FAST_POLL_MS : $seconds * 1000);
+        $this->SendDebug('Poll', sprintf(
+            'Run finished, status %d. %s',
+            $this->GetStatus(),
+            $more ? 'More mails are waiting, next run in 2 s.' : sprintf('Next check in %d s.', $seconds)
+        ), 0);
     }
 
     /**
@@ -210,8 +226,12 @@ class TankLevelMail extends IPSModule
 
     protected function CreateSource(): TankLevelMailSource
     {
+        $debug = function (string $topic, string $text): void {
+            $this->SendDebug($topic, $text, 0);
+        };
+
         if ($this->ReadPropertyInteger('Source') === self::SOURCE_SYMCON) {
-            return new TankLevelSymconImapSource($this->ReadPropertyInteger('ImapInstanceID'));
+            return new TankLevelSymconImapSource($this->ReadPropertyInteger('ImapInstanceID'), $debug);
         }
 
         $security = $this->ReadPropertyInteger('ImapSecurity');
@@ -219,7 +239,6 @@ class TankLevelMail extends IPSModule
         if ($port <= 0) {
             $port = $security === TankLevelImapClient::SECURITY_SSL ? 993 : 143;
         }
-        $folder = trim($this->ReadPropertyString('ImapFolder'));
 
         return new TankLevelDirectImapSource([
             'Host'       => trim($this->ReadPropertyString('ImapHost')),
@@ -228,8 +247,16 @@ class TankLevelMail extends IPSModule
             'VerifyPeer' => $this->ReadPropertyBoolean('ImapVerifyPeer'),
             'User'       => $this->ReadPropertyString('ImapUser'),
             'Password'   => $this->ReadPropertyString('ImapPassword'),
-            'Folder'     => $folder === '' ? 'INBOX' : $folder,
+            'Folder'     => $this->FolderName(),
+            'Debug'      => $debug,
         ]);
+    }
+
+    private function FolderName(): string
+    {
+        $folder = trim($this->ReadPropertyString('ImapFolder'));
+
+        return $folder === '' ? 'INBOX' : $folder;
     }
 
     private function ConfigurationComplete(): bool
@@ -288,39 +315,75 @@ class TankLevelMail extends IPSModule
         $started = microtime(true);
         $readings = [];
         $handled = 0;
+        $looked = 0;
         $reachedUid = $lastUid;
         $more = false;
         $failure = null;
 
+        $pending = $source->CountAfter($lastUid);
+        $this->SendDebug('Mails', sprintf('%d mail(s) in the folder are newer than the saved position (UID %d) and still have to be looked at', $pending, $lastUid), 0);
+        $this->SendDebug('Mails', sprintf(
+            'Filters: sender "%s", subject "%s", recipient "%s", keyword "%s" (empty means: not used)',
+            implode(' | ', $sender),
+            implode(' | ', $subject),
+            implode(' | ', $recipient),
+            implode(' | ', $keyword)
+        ), 0);
+
         while (true) {
             if ((microtime(true) - $started) > self::TIME_BUDGET_SECONDS) {
+                $this->SendDebug('Mails', sprintf('Time budget of %d s for this run is used up, the rest follows in the next run', self::TIME_BUDGET_SECONDS), 0);
                 $more = true;
                 break;
             }
             $mails = $source->ListMeta($reachedUid, self::META_CHUNK);
+            $this->SendDebug('Mails', sprintf('Sender, subject and flags received for %d mail(s) after UID %d', count($mails), $reachedUid), 0);
             if (count($mails) === 0) {
                 break;
             }
             foreach ($mails as $mail) {
                 $uid = (int) $mail['UID'];
-                if ($this->MatchesFilter($mail, $sender, $subject, $recipient, $keyword)) {
-                    if ($handled >= $limit || (microtime(true) - $started) > self::TIME_BUDGET_SECONDS) {
+                $label = sprintf('UID %d [%s | %s]', $uid, $this->Shorten((string) ($mail['SenderAddress'] ?? '')), $this->Shorten((string) ($mail['Subject'] ?? '')));
+                $mismatch = $this->FilterMismatch($mail, $sender, $subject, $recipient, $keyword);
+                if ($mismatch === '') {
+                    if ($handled >= $limit) {
+                        $this->SendDebug('Mails', sprintf('Limit of %d mail(s) per run reached, the rest follows in the next run', $limit), 0);
+                        $more = true;
+                        break 2;
+                    }
+                    if ((microtime(true) - $started) > self::TIME_BUDGET_SECONDS) {
+                        $this->SendDebug('Mails', sprintf('Time budget of %d s for this run is used up, the rest follows in the next run', self::TIME_BUDGET_SECONDS), 0);
                         $more = true;
                         break 2;
                     }
                     try {
                         $body = $source->FetchBody($uid);
                     } catch (Throwable $e) {
+                        $this->SendDebug('Mails', $label . ': mail could not be read (' . $e->getMessage() . '), the position stays in front of it', 0);
                         $failure = $e;
                         break 2;
                     }
                     $handled++;
-                    $parsed = TankLevelMailParser::Parse((string) ($body['Text'] ?? ''), (string) ($body['ContentType'] ?? ''));
+                    $text = (string) ($body['Text'] ?? '');
+                    $parsed = TankLevelMailParser::Parse($text, (string) ($body['ContentType'] ?? ''));
                     if ($parsed !== null) {
                         $readings[] = $parsed;
+                        $this->SendDebug('Mails', sprintf(
+                            '%s: reading found, measured %s: %s %% = %s l of %s l',
+                            $label,
+                            date('d.m.Y H:i:s', $parsed['Timestamp']),
+                            $this->Number($parsed['Percent']),
+                            $this->Number($parsed['Liters']),
+                            $this->Number($parsed['Capacity'])
+                        ), 0);
+                    } else {
+                        $this->SendDebug('Mails', sprintf('%s: no tank level reading in the mail text (%d characters), ignored', $label, strlen($text)), 0);
                     }
+                } else {
+                    $this->SendDebug('Mails', $label . ': skipped, ' . $mismatch, 0);
                 }
                 $reachedUid = $uid;
+                $looked++;
             }
             if (count($mails) < self::META_CHUNK) {
                 break;
@@ -329,6 +392,17 @@ class TankLevelMail extends IPSModule
 
         $added = $this->StoreReadings($readings);
         $this->WriteAttributeInteger('LastUID', $reachedUid);
+
+        $this->SendDebug('Mails', sprintf(
+            'Summary of this run: looked at %d of %d mail(s), downloaded %d, readings found %d, new in the archive %d. Still to look at: %d. Saved position now UID %d.',
+            $looked,
+            $pending,
+            $handled,
+            count($readings),
+            $added,
+            max(0, $pending - $looked),
+            $reachedUid
+        ), 0);
 
         if ($added > 0) {
             $this->LogMessage(sprintf('%d new tank level reading(s) stored', $added), KL_MESSAGE);
@@ -367,12 +441,14 @@ class TankLevelMail extends IPSModule
 
         $archive = $this->GetArchiveID();
         if ($archive === 0) {
+            $this->SendDebug('Archive', 'Archive is not used (switched off or no archive instance found), only the current values are set', 0);
             if ($newest['Timestamp'] > $this->GetValue('MeasuredAt')) {
                 $this->PublishCurrent($newest, 0, $times);
             }
 
             return count($byTime);
         }
+        $this->SendDebug('Archive', sprintf('%d distinct measurement time(s) to check against the archive', count($byTime)), 0);
 
         $percentID = $this->GetIDForIdent('Percent');
         $litersID = $this->GetIDForIdent('Liters');
@@ -381,9 +457,11 @@ class TankLevelMail extends IPSModule
         foreach ($times as $time) {
             if ($this->ArchiveRows($archive, $percentID, $time) > 0) {
                 unset($newPercent[$time]);
+                $this->SendDebug('Archive', sprintf('%s: fill level is already in the archive, skipped', date('d.m.Y H:i:s', $time)), 0);
             }
             if ($this->ArchiveRows($archive, $litersID, $time) > 0) {
                 unset($newLiters[$time]);
+                $this->SendDebug('Archive', sprintf('%s: volume is already in the archive, skipped', date('d.m.Y H:i:s', $time)), 0);
             }
         }
 
@@ -431,13 +509,16 @@ class TankLevelMail extends IPSModule
         foreach ($readings as $reading) {
             $rows[] = ['TimeStamp' => $reading['Timestamp'], 'Value' => $reading[$field]];
         }
+        $this->SendDebug('Archive', sprintf('Writing %d %s value(s) at their measurement times (%s ... %s)', count($rows), $field, date('d.m.Y H:i:s', $rows[0]['TimeStamp']), date('d.m.Y H:i:s', $rows[count($rows) - 1]['TimeStamp'])), 0);
         AC_AddLoggedValues($archive, $variableID, $rows);
 
         foreach (array_keys($readings) as $time) {
             if ($this->ArchiveRows($archive, $variableID, $time) < 1) {
+                $this->SendDebug('Archive', sprintf('%s value at %s could not be read back from the archive', $field, date('d.m.Y H:i:s', $time)), 0);
                 throw new RuntimeException('Archive write could not be verified');
             }
         }
+        $this->SendDebug('Archive', sprintf('%d %s value(s) written and read back from the archive', count($rows), $field), 0);
     }
 
     /**
@@ -453,6 +534,13 @@ class TankLevelMail extends IPSModule
         $this->SetValue('Liters', $reading['Liters']);
         $this->SetValue('Capacity', $reading['Capacity']);
         $this->SetValue('MeasuredAt', $reading['Timestamp']);
+        $this->SendDebug('Current', sprintf(
+            'Current values set: %s %% = %s l of %s l, measured %s',
+            $this->Number($reading['Percent']),
+            $this->Number($reading['Liters']),
+            $this->Number($reading['Capacity']),
+            date('d.m.Y H:i:s', $reading['Timestamp'])
+        ), 0);
 
         if ($archive > 0) {
             $finished = time();
@@ -465,6 +553,9 @@ class TankLevelMail extends IPSModule
             if (!$collides) {
                 AC_DeleteVariableData($archive, $this->GetIDForIdent('Percent'), $started, $finished);
                 AC_DeleteVariableData($archive, $this->GetIDForIdent('Liters'), $started, $finished);
+                $this->SendDebug('Archive', 'Entry that Symcon logged at processing time was removed again', 0);
+            } else {
+                $this->SendDebug('Archive', 'Entry at processing time was kept because a reading has exactly that time', 0);
             }
             $this->WriteAttributeBoolean('NeedsReaggregate', true);
         }
@@ -476,6 +567,7 @@ class TankLevelMail extends IPSModule
         if ($archive > 0) {
             AC_ReAggregateVariable($archive, $this->GetIDForIdent('Percent'));
             AC_ReAggregateVariable($archive, $this->GetIDForIdent('Liters'));
+            $this->SendDebug('Archive', 'Archive data of both variables re-aggregated', 0);
         }
         $this->WriteAttributeBoolean('NeedsReaggregate', false);
     }
@@ -498,6 +590,7 @@ class TankLevelMail extends IPSModule
         foreach (['Percent', 'Liters'] as $ident) {
             $id = $this->GetIDForIdent($ident);
             if (!AC_GetLoggingStatus($archive, $id)) {
+                $this->SendDebug('Archive', 'Logging switched on for ' . $ident, 0);
                 AC_SetLoggingStatus($archive, $id, true);
                 AC_SetAggregationType($archive, $id, 0);
                 $changed = true;
@@ -524,22 +617,42 @@ class TankLevelMail extends IPSModule
         }));
     }
 
-    private function MatchesFilter(array $mail, array $sender, array $subject, array $recipient, array $keyword): bool
+    /**
+     * @return string empty if the mail passes all filters, otherwise the reason it is skipped
+     */
+    private function FilterMismatch(array $mail, array $sender, array $subject, array $recipient, array $keyword): string
     {
-        if (!$this->ContainsAny(strtolower((string) ($mail['SenderAddress'] ?? '') . ' ' . (string) ($mail['SenderName'] ?? '')), $sender)) {
-            return false;
+        $address = trim((string) ($mail['SenderAddress'] ?? ''));
+        $name = trim((string) ($mail['SenderName'] ?? ''));
+        if (!$this->ContainsAny(strtolower($address . ' ' . $name), $sender)) {
+            return sprintf('sender "%s" does not match the sender filter "%s"', $this->Shorten($name !== '' ? $name . ' <' . $address . '>' : $address), implode(' | ', $sender));
         }
-        if (!$this->ContainsAny(strtolower((string) ($mail['Subject'] ?? '')), $subject)) {
-            return false;
+        $title = (string) ($mail['Subject'] ?? '');
+        if (!$this->ContainsAny(strtolower($title), $subject)) {
+            return sprintf('subject "%s" does not match the subject filter "%s"', $this->Shorten($title), implode(' | ', $subject));
         }
-        if (!$this->ContainsAny(strtolower((string) ($mail['Recipient'] ?? '')), $recipient)) {
-            return false;
+        $to = (string) ($mail['Recipient'] ?? '');
+        if (!$this->ContainsAny(strtolower($to), $recipient)) {
+            return sprintf('recipient "%s" does not match the recipient filter "%s"', $this->Shorten($to), implode(' | ', $recipient));
         }
-        if (count($keyword) > 0 && !$this->HasKeyword($mail['Flags'] ?? '', $keyword)) {
-            return false;
+        $flags = $mail['Flags'] ?? '';
+        if (count($keyword) > 0 && !$this->HasKeyword($flags, $keyword)) {
+            return sprintf('IMAP flags "%s" do not contain the keyword filter "%s"', is_array($flags) ? implode(' ', $flags) : (string) $flags, implode(' | ', $keyword));
         }
 
-        return true;
+        return '';
+    }
+
+    private function Shorten(string $text, int $length = 60): string
+    {
+        $text = trim((string) preg_replace('/\s+/', ' ', $text));
+
+        return strlen($text) > $length ? substr($text, 0, $length - 3) . '...' : $text;
+    }
+
+    private function Number(float $value): string
+    {
+        return rtrim(rtrim(number_format($value, 2, '.', ''), '0'), '.');
     }
 
     private function ContainsAny(string $haystack, array $needles): bool
