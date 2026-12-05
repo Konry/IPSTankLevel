@@ -1,0 +1,13 @@
+{
+    "id": "{14788949-B65D-4E6B-B8FD-E912B6674787}",
+    "name": "TankLevelMail",
+    "type": 3,
+    "vendor": "JP",
+    "aliases": [
+        "Tank Level Mail"
+    ],
+    "parentRequirements": [],
+    "childRequirements": [],
+    "implemented": [],
+    "prefix": "TLM"
+}

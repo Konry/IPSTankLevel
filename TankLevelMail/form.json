@@ -1,0 +1,82 @@
+{
+    "elements": [
+        {
+            "type": "SelectInstance",
+            "name": "ImapInstanceID",
+            "caption": "IMAP instance"
+        },
+        {
+            "type": "ValidationTextBox",
+            "name": "SenderFilter",
+            "caption": "Sender contains"
+        },
+        {
+            "type": "ValidationTextBox",
+            "name": "SubjectFilter",
+            "caption": "Subject contains"
+        },
+        {
+            "type": "ValidationTextBox",
+            "name": "RecipientFilter",
+            "caption": "Recipient contains"
+        },
+        {
+            "type": "ValidationTextBox",
+            "name": "KeywordFilter",
+            "caption": "IMAP keyword"
+        },
+        {
+            "type": "NumberSpinner",
+            "name": "PollSeconds",
+            "caption": "Check interval",
+            "minimum": 60,
+            "suffix": " s"
+        },
+        {
+            "type": "NumberSpinner",
+            "name": "MaxMailsPerRun",
+            "caption": "Mails per run",
+            "minimum": 1,
+            "maximum": 500
+        },
+        {
+            "type": "CheckBox",
+            "name": "WriteArchive",
+            "caption": "Write readings to archive at measurement time"
+        }
+    ],
+    "actions": [
+        {
+            "type": "Button",
+            "caption": "Check mailbox now",
+            "onClick": "TLM_Poll($id);"
+        },
+        {
+            "type": "Button",
+            "caption": "Rescan all mails",
+            "onClick": "TLM_Rescan($id);"
+        },
+        {
+            "type": "Button",
+            "caption": "Show reported mail flags",
+            "onClick": "echo TLM_DescribeFlags($id);"
+        }
+    ],
+    "status": [
+        {
+            "code": 102,
+            "icon": "active",
+            "caption": "Active"
+        },
+        {
+            "code": 104,
+            "icon": "inactive",
+            "caption": "Select an IMAP instance"
+        },
+        {
+            "code": 201,
+            "icon": "error",
+            "caption": "IMAP instance not readable"
+        }
+    ]
+}

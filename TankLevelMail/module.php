@@ -1,0 +1,417 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/../libs/MailParser.php';
+
+class TankLevelMail extends IPSModule
+{
+    private const ARCHIVE_MODULE_ID = '{43192F0B-135B-4CE7-A0A7-1475603F3060}';
+    private const FAST_POLL_MS = 2000;
+    private const TIME_BUDGET_SECONDS = 8.0;
+
+    public function Create()
+    {
+        parent::Create();
+
+        $this->RegisterPropertyInteger('ImapInstanceID', 0);
+        $this->RegisterPropertyString('SenderFilter', '');
+        $this->RegisterPropertyString('SubjectFilter', '');
+        $this->RegisterPropertyString('RecipientFilter', '');
+        $this->RegisterPropertyString('KeywordFilter', '');
+        $this->RegisterPropertyInteger('PollSeconds', 600);
+        $this->RegisterPropertyInteger('MaxMailsPerRun', 50);
+        $this->RegisterPropertyBoolean('WriteArchive', true);
+
+        $this->RegisterAttributeInteger('LastUID', 0);
+        $this->RegisterAttributeString('ConfigHash', '');
+        $this->RegisterAttributeBoolean('NeedsReaggregate', false);
+
+        $this->RegisterTimer('Poll', 0, 'TLM_Poll($_IPS[\'TARGET\']);');
+
+        $this->EnsureProfile('TankLevelMail.Percent', ' %', 100.0, 'Gauge');
+        $this->EnsureProfile('TankLevelMail.Liters', ' l', 0.0, 'Drops');
+    }
+
+    public function ApplyChanges()
+    {
+        parent::ApplyChanges();
+
+        $this->RegisterVariableFloat('Percent', 'Fill level', 'TankLevelMail.Percent', 10);
+        $this->RegisterVariableFloat('Liters', 'Volume', 'TankLevelMail.Liters', 20);
+        $this->RegisterVariableFloat('Capacity', 'Capacity', 'TankLevelMail.Liters', 30);
+        $this->RegisterVariableInteger('MeasuredAt', 'Measured at', '~UnixTimestamp', 40);
+
+        if (IPS_GetKernelRunlevel() != KR_READY) {
+            $this->RegisterMessage(0, IPS_KERNELSTARTED);
+            return;
+        }
+
+        $imap = $this->ReadPropertyInteger('ImapInstanceID');
+        if ($imap <= 0 || !IPS_InstanceExists($imap)) {
+            $this->SetTimerInterval('Poll', 0);
+            $this->ChangeStatus(104);
+            return;
+        }
+
+        // Another source or another filter may match different mails, so start over.
+        $hash = md5(implode('|', [
+            $imap,
+            strtolower(trim($this->ReadPropertyString('SenderFilter'))),
+            strtolower(trim($this->ReadPropertyString('SubjectFilter'))),
+            strtolower(trim($this->ReadPropertyString('RecipientFilter'))),
+            strtolower(trim($this->ReadPropertyString('KeywordFilter'))),
+        ]));
+        if ($hash !== $this->ReadAttributeString('ConfigHash')) {
+            $this->WriteAttributeString('ConfigHash', $hash);
+            $this->WriteAttributeInteger('LastUID', 0);
+        }
+
+        $this->ChangeStatus(102);
+        $this->GetArchiveID();
+        $this->SetTimerInterval('Poll', self::FAST_POLL_MS);
+    }
+
+    public function MessageSink($TimeStamp, $SenderID, $Message, $Data)
+    {
+        parent::MessageSink($TimeStamp, $SenderID, $Message, $Data);
+
+        if ($Message == IPS_KERNELSTARTED) {
+            $this->ApplyChanges();
+        }
+    }
+
+    /**
+     * Reads new mails from the IMAP instance. Called by the timer and by the form button.
+     */
+    public function Poll()
+    {
+        $imap = $this->ReadPropertyInteger('ImapInstanceID');
+        if ($imap <= 0 || !IPS_InstanceExists($imap)) {
+            $this->SetTimerInterval('Poll', 0);
+            $this->ChangeStatus(104);
+            return;
+        }
+
+        $more = false;
+        try {
+            $more = $this->ProcessMailbox($imap);
+            $this->ChangeStatus(102);
+        } catch (Throwable $e) {
+            $this->SendDebug('Poll', $e->getMessage(), 0);
+            $this->ChangeStatus(201);
+        }
+
+        $seconds = max(60, $this->ReadPropertyInteger('PollSeconds'));
+        $this->SetTimerInterval('Poll', $more ? self::FAST_POLL_MS : $seconds * 1000);
+    }
+
+    /**
+     * Forgets which mails were seen and reads the whole mailbox again. Readings that are
+     * already in the archive are skipped, so this is safe to repeat.
+     */
+    public function Rescan()
+    {
+        $this->WriteAttributeInteger('LastUID', 0);
+        $this->SetTimerInterval('Poll', self::FAST_POLL_MS);
+    }
+
+    private function ProcessMailbox(int $imap): bool
+    {
+        $mails = $this->Quiet(function () use ($imap) {
+            return IMAP_GetCachedMails($imap);
+        });
+        if (!is_array($mails)) {
+            throw new RuntimeException('Unexpected answer from the IMAP instance');
+        }
+
+        $lastUid = $this->ReadAttributeInteger('LastUID');
+        $sender = strtolower(trim($this->ReadPropertyString('SenderFilter')));
+        $subject = strtolower(trim($this->ReadPropertyString('SubjectFilter')));
+        $recipient = strtolower(trim($this->ReadPropertyString('RecipientFilter')));
+        $keyword = strtolower(trim($this->ReadPropertyString('KeywordFilter')));
+
+        $candidates = [];
+        foreach ($mails as $mail) {
+            $uid = (int) ($mail['UID'] ?? 0);
+            if ($uid > $lastUid && $this->MatchesFilter($mail, $sender, $subject, $recipient, $keyword)) {
+                $candidates[$uid] = $uid;
+            }
+        }
+        ksort($candidates);
+
+        $limit = max(1, $this->ReadPropertyInteger('MaxMailsPerRun'));
+        $started = microtime(true);
+        $readings = [];
+        $handled = 0;
+        $reachedUid = $lastUid;
+        $more = false;
+        $failure = '';
+
+        foreach ($candidates as $uid) {
+            if ($handled >= $limit || (microtime(true) - $started) > self::TIME_BUDGET_SECONDS) {
+                $more = true;
+                break;
+            }
+            try {
+                $mail = $this->Quiet(function () use ($imap, $uid) {
+                    return IMAP_GetMailEx($imap, (string) $uid);
+                });
+            } catch (Throwable $e) {
+                $failure = $e->getMessage();
+                break;
+            }
+            $handled++;
+            $reachedUid = $uid;
+            if (!is_array($mail)) {
+                continue;
+            }
+            $parsed = TankLevelMailParser::Parse((string) ($mail['Text'] ?? ''), (string) ($mail['ContentType'] ?? ''));
+            if ($parsed !== null) {
+                $readings[] = $parsed;
+            }
+        }
+
+        $added = $this->StoreReadings($readings);
+        $this->WriteAttributeInteger('LastUID', $reachedUid);
+
+        if ($added > 0) {
+            $this->LogMessage(sprintf('%d new tank level reading(s) stored', $added), KL_MESSAGE);
+        }
+        if ($failure !== '') {
+            throw new RuntimeException($failure);
+        }
+        if (!$more && $this->ReadAttributeBoolean('NeedsReaggregate')) {
+            $this->Reaggregate();
+        }
+
+        return $more;
+    }
+
+    /**
+     * Writes readings to the archive at their measurement time and shows the newest one.
+     *
+     * @return int number of readings that were new
+     */
+    private function StoreReadings(array $readings): int
+    {
+        if (count($readings) === 0) {
+            return 0;
+        }
+
+        // One entry per measurement time, oldest first.
+        $byTime = [];
+        foreach ($readings as $reading) {
+            $byTime[$reading['Timestamp']] = $reading;
+        }
+        ksort($byTime);
+
+        $archive = $this->GetArchiveID();
+        $percentID = $this->GetIDForIdent('Percent');
+        $litersID = $this->GetIDForIdent('Liters');
+
+        $new = $byTime;
+        if ($archive > 0) {
+            $times = array_keys($byTime);
+            $existing = AC_GetLoggedValues($archive, $percentID, min($times) - 1, max($times) + 1, 0);
+            if (is_array($existing)) {
+                foreach ($existing as $entry) {
+                    unset($new[(int) $entry['TimeStamp']]);
+                }
+            }
+        }
+
+        $newest = end($byTime);
+        if ($newest['Timestamp'] > $this->GetValue('MeasuredAt')) {
+            $this->PublishCurrent($newest, $archive);
+        }
+
+        if ($archive > 0 && count($new) > 0) {
+            $percentValues = [];
+            $litersValues = [];
+            foreach ($new as $reading) {
+                $percentValues[] = ['TimeStamp' => $reading['Timestamp'], 'Value' => $reading['Percent']];
+                $litersValues[] = ['TimeStamp' => $reading['Timestamp'], 'Value' => $reading['Liters']];
+            }
+            AC_AddLoggedValues($archive, $percentID, $percentValues);
+            AC_AddLoggedValues($archive, $litersID, $litersValues);
+            $this->WriteAttributeBoolean('NeedsReaggregate', true);
+        }
+
+        return count($new);
+    }
+
+    /**
+     * Sets the current values. The archive would log them at processing time, so that
+     * entry is removed again; the reading is archived at its measurement time instead.
+     */
+    private function PublishCurrent(array $reading, int $archive): void
+    {
+        $started = time();
+        $this->SetValue('Percent', $reading['Percent']);
+        $this->SetValue('Liters', $reading['Liters']);
+        $this->SetValue('Capacity', $reading['Capacity']);
+        $this->SetValue('MeasuredAt', $reading['Timestamp']);
+
+        if ($archive > 0) {
+            $finished = time();
+            AC_DeleteVariableData($archive, $this->GetIDForIdent('Percent'), $started, $finished);
+            AC_DeleteVariableData($archive, $this->GetIDForIdent('Liters'), $started, $finished);
+            $this->WriteAttributeBoolean('NeedsReaggregate', true);
+        }
+    }
+
+    private function Reaggregate(): void
+    {
+        $archive = $this->GetArchiveID();
+        if ($archive > 0) {
+            AC_ReAggregateVariable($archive, $this->GetIDForIdent('Percent'));
+            AC_ReAggregateVariable($archive, $this->GetIDForIdent('Liters'));
+        }
+        $this->WriteAttributeBoolean('NeedsReaggregate', false);
+    }
+
+    /**
+     * Returns the archive instance and makes sure both level variables are logged, or 0 if unused.
+     */
+    private function GetArchiveID(): int
+    {
+        if (!$this->ReadPropertyBoolean('WriteArchive')) {
+            return 0;
+        }
+        $archives = IPS_GetInstanceListByModuleID(self::ARCHIVE_MODULE_ID);
+        if (count($archives) === 0) {
+            return 0;
+        }
+        $archive = (int) $archives[0];
+
+        $changed = false;
+        foreach (['Percent', 'Liters'] as $ident) {
+            $id = $this->GetIDForIdent($ident);
+            if (!AC_GetLoggingStatus($archive, $id)) {
+                AC_SetLoggingStatus($archive, $id, true);
+                AC_SetAggregationType($archive, $id, 0);
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            IPS_ApplyChanges($archive);
+        }
+
+        return $archive;
+    }
+
+    private function MatchesFilter(array $mail, string $sender, string $subject, string $recipient, string $keyword): bool
+    {
+        if ($sender !== '') {
+            $haystack = strtolower((string) ($mail['SenderAddress'] ?? '') . ' ' . (string) ($mail['SenderName'] ?? ''));
+            if (strpos($haystack, $sender) === false) {
+                return false;
+            }
+        }
+        if ($subject !== '') {
+            if (strpos(strtolower((string) ($mail['Subject'] ?? '')), $subject) === false) {
+                return false;
+            }
+        }
+        if ($recipient !== '') {
+            if (strpos(strtolower((string) ($mail['Recipient'] ?? '')), $recipient) === false) {
+                return false;
+            }
+        }
+        if ($keyword !== '' && !$this->HasKeyword($mail['Flags'] ?? '', $keyword)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * True if the IMAP flags of a mail contain the keyword (whole word, any case, with or without a leading backslash).
+     *
+     * @param array|string $flags
+     */
+    private function HasKeyword($flags, string $keyword): bool
+    {
+        $tokens = is_array($flags) ? $flags : preg_split('/[\s,;|]+/', (string) $flags);
+        foreach ($tokens as $token) {
+            if (strtolower(ltrim(trim((string) $token), '\\')) === $keyword) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Lists which flag combinations the IMAP instance reports and how many mails carry each one.
+     * Helps to check whether IMAP keywords are visible at all.
+     */
+    public function DescribeFlags(): string
+    {
+        $imap = $this->ReadPropertyInteger('ImapInstanceID');
+        if ($imap <= 0 || !IPS_InstanceExists($imap)) {
+            return 'No IMAP instance selected';
+        }
+        try {
+            $mails = $this->Quiet(function () use ($imap) {
+                return IMAP_GetCachedMails($imap);
+            });
+        } catch (Throwable $e) {
+            return 'IMAP instance not readable';
+        }
+        if (!is_array($mails) || count($mails) === 0) {
+            return 'No mails in the cache';
+        }
+
+        $counts = [];
+        foreach ($mails as $mail) {
+            $flags = $mail['Flags'] ?? '';
+            $key = trim(is_array($flags) ? implode(' ', $flags) : (string) $flags);
+            $key = $key === '' ? '(no flags)' : $key;
+            $counts[$key] = ($counts[$key] ?? 0) + 1;
+        }
+        arsort($counts);
+
+        $lines = [sprintf('%d mails, flags as reported:', count($mails))];
+        foreach (array_slice($counts, 0, 20, true) as $key => $count) {
+            $lines[] = $key . ': ' . $count;
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Runs a call to another instance and turns PHP warnings (Symcon raises them as alerts) into exceptions.
+     */
+    private function Quiet(callable $call)
+    {
+        set_error_handler(function (int $number, string $message): bool {
+            throw new ErrorException($message, 0, $number);
+        });
+        try {
+            return $call();
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    private function ChangeStatus(int $status): void
+    {
+        if ($this->GetStatus() !== $status) {
+            $this->SetStatus($status);
+            $this->LogMessage(sprintf('Status changed to %d', $status), KL_MESSAGE);
+        }
+    }
+
+    private function EnsureProfile(string $name, string $suffix, float $maximum, string $icon): void
+    {
+        if (!IPS_VariableProfileExists($name)) {
+            IPS_CreateVariableProfile($name, VARIABLETYPE_FLOAT);
+        }
+        IPS_SetVariableProfileText($name, '', $suffix);
+        IPS_SetVariableProfileValues($name, 0, $maximum, 0);
+        IPS_SetVariableProfileDigits($name, 0);
+        IPS_SetVariableProfileIcon($name, $icon);
+    }
+}
