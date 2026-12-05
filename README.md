@@ -46,7 +46,11 @@ The shown values always belong to the newest **measurement time**, not to the ne
   measurement time, so the level can be reconstructed as far back as the mails reach.
 - Readings are unique by measurement time. Duplicates (for example the same mail forwarded twice)
   and repeated scans do not create double entries.
-- New mails are picked up every *Check interval* seconds.
+- New mails are picked up every *Check interval* seconds (default 10800, which is 3 hours).
+  The IMAP instance refreshes its own mailbox cache on its own interval; new mails become visible to this module
+  after that refresh. *Check mailbox now* reads right away.
+- Large backlogs (hundreds of mails, arriving in any order) are handled in batches until everything is read.
+  The order of arrival does not matter, because every reading is stored at its own measurement time.
 - *Rescan all mails* starts over, for example after clearing the archive. Changing the IMAP instance
   or a filter also starts over.
 - Switch *Write readings to archive* off to only show the current values.

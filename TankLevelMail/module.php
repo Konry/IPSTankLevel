@@ -19,7 +19,7 @@ class TankLevelMail extends IPSModule
         $this->RegisterPropertyString('SubjectFilter', '');
         $this->RegisterPropertyString('RecipientFilter', '');
         $this->RegisterPropertyString('KeywordFilter', '');
-        $this->RegisterPropertyInteger('PollSeconds', 600);
+        $this->RegisterPropertyInteger('PollSeconds', 10800);
         $this->RegisterPropertyInteger('MaxMailsPerRun', 50);
         $this->RegisterPropertyBoolean('WriteArchive', true);
 
