@@ -9,6 +9,9 @@ declare(strict_types=1);
  *   ... letzte Messung am 15.03.2025 08:30:00.
  *   Das letzte gemessene Volumen hat 50 % erreicht.
  *   Das entspricht 1000 l von 2000 l.
+ *
+ * The text may arrive as plain text, as HTML, or as a raw MIME body (multipart, quoted-printable,
+ * base64, forwarded mails, mails attached to mails). Plain text parts are tried before HTML parts.
  */
 class TankLevelMailParser
 {
@@ -17,20 +20,44 @@ class TankLevelMailParser
      */
     public static function Parse(string $text, string $contentType = '', ?DateTimeZone $timeZone = null): ?array
     {
-        $result = self::ParseNormalized(self::Normalize($text, $contentType), $timeZone);
-        if ($result === null && preg_match('/=[0-9A-F]{2}|=\r?\n/', $text)) {
-            // Quoted-printable that was not decoded (soft line breaks, encoded umlauts).
-            $result = self::ParseNormalized(self::Normalize(quoted_printable_decode($text), $contentType), $timeZone);
+        $plain = [];
+        $html = [];
+        foreach (self::MimeParts($text) as $part) {
+            if (strpos($part['type'], 'html') !== false) {
+                $html[] = $part['body'];
+            } else {
+                $plain[] = $part['body'];
+            }
         }
 
-        return $result;
+        $candidates = [];
+        foreach ($plain as $body) {
+            $candidates[] = [$body, 'text/plain'];
+        }
+        foreach ($html as $body) {
+            $candidates[] = [$body, 'text/html'];
+        }
+        $candidates[] = [$text, $contentType];
+        if (preg_match('/=[0-9A-F]{2}|=\r?\n/', $text)) {
+            // Quoted-printable that was not decoded (soft line breaks, encoded umlauts).
+            $candidates[] = [quoted_printable_decode($text), $contentType];
+        }
+
+        foreach ($candidates as [$body, $type]) {
+            $result = self::ParseNormalized(self::Normalize($body, $type), $timeZone);
+            if ($result !== null) {
+                return $result;
+            }
+        }
+
+        return null;
     }
 
     private static function ParseNormalized(string $text, ?DateTimeZone $timeZone): ?array
     {
         $timePattern = '/letzte\s+Messung\s+am\s+(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?/iu';
         $percentPattern = '/Volumen\s+hat\s+([0-9][0-9.,]*)\s*%/iu';
-        $litersPattern = '/entspricht\s+([0-9][0-9.,]*)\s*l\s+von\s+([0-9][0-9.,]*)\s*l(?![[:alpha:]])/iu';
+        $litersPattern = '/entspricht\s+([0-9][0-9.,]*)\s*(?:Liter|[lI])\s+von\s+([0-9][0-9.,]*)\s*(?:Liter|[lI])(?![[:alpha:]])/iu';
 
         if (!preg_match($timePattern, $text, $time)
             || !preg_match($percentPattern, $text, $percent)
@@ -89,6 +116,98 @@ class TankLevelMailParser
     }
 
     /**
+     * Finds the text parts of a raw MIME body, decoded to UTF-8. The top-level headers are
+     * usually missing (the mail client only hands over the body), so the boundary is taken from
+     * the first boundary line. Nested multiparts and attached mails are followed.
+     *
+     * @return array[] list of ['type' => string, 'body' => string]
+     */
+    private static function MimeParts(string $raw, int $depth = 0): array
+    {
+        if ($depth > 6) {
+            return [];
+        }
+        if (preg_match('/\A\s*Content-(?:Type|Transfer-Encoding):/i', $raw)) {
+            return self::PartsFromEntity(ltrim($raw), $depth);
+        }
+        if (!preg_match('/^--([^\s]{3,})[ \t]*\r?\n(?=[A-Za-z][A-Za-z-]*:)/m', $raw, $match)) {
+            return [];
+        }
+
+        $segments = preg_split('/^--' . preg_quote($match[1], '/') . '(?:--)?[ \t]*\r?$/m', $raw);
+        if ($segments === false) {
+            return [];
+        }
+        array_shift($segments); // text before the first boundary
+
+        $parts = [];
+        foreach ($segments as $segment) {
+            $segment = ltrim($segment, "\r\n");
+            if (trim($segment) !== '') {
+                $parts = array_merge($parts, self::PartsFromEntity($segment, $depth));
+            }
+        }
+
+        return $parts;
+    }
+
+    private static function PartsFromEntity(string $entity, int $depth): array
+    {
+        $split = preg_split('/\r?\n\r?\n/', $entity, 2);
+        $headerBlock = $split[0];
+        $body = $split[1] ?? '';
+        if (!preg_match('/\A[A-Za-z][A-Za-z0-9-]*:/', $headerBlock)) {
+            $headerBlock = '';
+            $body = $entity;
+        }
+
+        $headers = self::ParseHeaders($headerBlock);
+        $contentType = $headers['content-type'] ?? 'text/plain';
+        $type = strtolower(trim(explode(';', $contentType)[0]));
+
+        if (strpos($type, 'multipart/') === 0) {
+            return self::MimeParts($body, $depth + 1);
+        }
+        if ($type === 'message/rfc822') {
+            return self::PartsFromEntity(ltrim($body), $depth + 1);
+        }
+        if (strpos($type, 'text/') !== 0) {
+            return []; // attachments such as images or PDFs
+        }
+
+        $encoding = strtolower(trim($headers['content-transfer-encoding'] ?? ''));
+        if ($encoding === 'quoted-printable') {
+            $body = quoted_printable_decode($body);
+        } elseif ($encoding === 'base64') {
+            $body = (string) base64_decode((string) preg_replace('/\s+/', '', $body));
+        }
+
+        $charset = preg_match('/charset\s*=\s*"?([^";\s]+)/i', $contentType, $match) ? strtolower($match[1]) : '';
+        if (in_array($charset, ['iso-8859-1', 'iso-8859-15', 'latin1', 'windows-1252', 'cp1252'], true)) {
+            $body = self::Latin1ToUtf8($body);
+        }
+
+        return [['type' => $type, 'body' => $body]];
+    }
+
+    /**
+     * @return string[] lower case header name => unfolded value
+     */
+    private static function ParseHeaders(string $block): array
+    {
+        $headers = [];
+        $unfolded = preg_replace('/\r?\n[ \t]+/', ' ', $block);
+        foreach (preg_split('/\r?\n/', (string) $unfolded) as $line) {
+            $position = strpos($line, ':');
+            if ($position !== false && $position > 0) {
+                $headers[strtolower(trim(substr($line, 0, $position)))] = trim(substr($line, $position + 1));
+            }
+        }
+
+        return $headers;
+    }
+
+    /**
      * Bodies in a legacy 8-bit charset (ISO-8859-1) are converted; valid UTF-8 stays untouched.
      */
     private static function ToUtf8(string $text): string
@@ -97,7 +216,12 @@ class TankLevelMailParser
             return $text;
         }
 
-        return preg_replace_callback('/[\x80-\xFF]/', function (array $match): string {
+        return self::Latin1ToUtf8($text);
+    }
+
+    private static function Latin1ToUtf8(string $text): string
+    {
+        return (string) preg_replace_callback('/[\x80-\xFF]/', function (array $match): string {
             $byte = ord($match[0]);
 
             return chr(0xC0 | ($byte >> 6)) . chr(0x80 | ($byte & 0x3F));

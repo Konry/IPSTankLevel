@@ -41,8 +41,9 @@ The shown values always belong to the newest **measurement time**, not to the ne
    The module looks for the keyword in the flags that the IMAP instance reports per mail; *Show reported mail flags* lists them.
    If a custom keyword does not show up there, the IMAP instance does not expose it and another filter has to be used.
    The mail text decides in the end: mails without a reading are ignored.
-   Readings are also found in forwarded mails (inline forward with header block, quoted lines, HTML-only bodies,
-   undecoded quoted-printable and ISO-8859-1 text). Mails that carry the original only as an attachment are not read.
+   Readings are also found in forwarded mails (inline forward with header block, quoted lines, HTML-only bodies),
+   in raw MIME bodies (multipart, quoted-printable, base64, ISO-8859-1; the plain text part is preferred)
+   and in mails that were forwarded as an attachment.
 
 ### History
 
